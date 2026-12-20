@@ -1,18 +1,22 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
-"""Fail-closed launcher; imports the experimental owner only after preflight."""
+"""Validate the selected board and pass the exclusive owner lock to mdinit."""
 import argparse
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
-import runpy
 import subprocess
 import sys
 
+HERE = Path(__file__).resolve().parent
+RUN = Path("/run/mtk-ccci")
+DT = Path("/proc/device-tree")
+VENDOR = Path("/run/rubens-vendor")
+LABEL = Path("/dev/disk/by-partlabel")
 PROTECTED = {
     "nvdata": "nvdata", "nvcfg": "nvcfg", "protect_f": "protect1",
-    "protect_s": "protect2", "mcf_ota": "mcf_ota_a",
+    "protect_s": "protect2",
 }
 
 
@@ -39,11 +43,68 @@ def validate_write_root(path, protected):
             raise RuntimeError(f"write root overlaps protected backing: {path}")
 
 
-def preflight():
-    if os.geteuid() != 0:
-        raise RuntimeError("modem owner requires root")
-    if os.environ.get("MTK_CCCI_BOARD") != "qqcandy":
-        raise RuntimeError("only the explicitly selected qqcandy profile is supported")
+def boot_slot():
+    slot = (DT / "chosen/xiaomi,boot-slot").read_bytes()
+    if slot not in (b"a\0", b"b\0"):
+        raise RuntimeError("Missing or invalid LK boot slot")
+    return chr(slot[0])
+
+
+def rubens_preflight():
+    if os.path.samefile("/proc/self/ns/mnt", "/proc/1/ns/mnt"):
+        raise RuntimeError("Start via rubens-modem.service in a private mount namespace")
+    if b"xiaomi,rubens" not in (DT / "compatible").read_bytes().split(b"\0"):
+        raise RuntimeError("This modem profile only supports Rubens")
+    if (HERE / "kernel.release").read_text().strip() != os.uname().release:
+        raise RuntimeError("Owner and running kernel do not match")
+    if Path("/sys/kernel/ccci/boot").read_text().split("|")[0].strip() != "md1:0":
+        raise RuntimeError("MD1 isn't idle")
+    if "LK load MD success!" not in Path("/sys/kernel/ccci/lk_md").read_text():
+        raise RuntimeError("LK did not load the modem image")
+    for dev in ("ccci_monitor", "ccci_fs", "ccci_rpc", "ccci_ccb_ctrl", "ttyCCCI0", "ttyCMIPC1"):
+        if not Path("/dev", dev).is_char_device():
+            raise RuntimeError(f"Missing modem port {dev}")
+    for name in ("10209000.ccifdriver", "10014000.dpmaif", "soc@0:ccci_scp"):
+        if not Path("/sys/bus/platform/devices", name, "driver").is_symlink():
+            raise RuntimeError(f"Missing driver for {name}")
+    if not (HERE / "rubens.properties").is_file():
+        raise RuntimeError("Missing Rubens property table")
+    if not (VENDOR / "etc/md").is_dir():
+        raise RuntimeError("Stock vendor firmware not mounted")
+    slot = boot_slot()
+    for label in ("nvram", "md1img_" + slot):
+        if not (LABEL / label).is_block_device():
+            raise RuntimeError(f"Missing {label}")
+    return slot
+
+
+def rubens_mount_sources(slot):
+    mounts = {**PROTECTED, "mcf_ota": "mcf_ota_" + slot}
+    root = RUN / "vendor"
+    root.mkdir(exist_ok=True)
+    for name, part in mounts.items():
+        target, device = root / name, LABEL / part
+        target.mkdir(exist_ok=True)
+        if not device.is_block_device() or target.is_mount():
+            raise RuntimeError(f"Unexpected mount or partition for {part}")
+        # A second mount of nvdata uses the existing read-only superblock.
+        subprocess.run(["mount", "-t", "ext4", "-o", "ro,noload,nodev,nosuid,noexec",
+                        device, target], check=True)
+        info = subprocess.check_output(["findmnt", "-J", "-o", "TARGET,SOURCE,OPTIONS",
+                                        "--mountpoint", target])
+        validate_mount(json.loads(info), target, device)
+    os.environ.update(MTK_CCCI_VENDOR_ROOT=str(root),
+                      MTK_CCCI_VENDOR_ETC_ROOT=str(VENDOR),
+                      MTK_CCCI_PROPERTY_TABLE=str(HERE / "rubens.properties"))
+    for key, name in (("MTK_CCCI_PRIVATE_ROOT", "private"),
+                      ("MDINIT_OVERLAY_ROOT", "overlay")):
+        path = RUN / name
+        validate_write_root(path, [root, VENDOR])
+        path.mkdir(mode=0o700, exist_ok=True)
+        os.environ[key] = str(path)
+
+
+def qqcandy_preflight():
     expected_release = os.environ.get("MTK_CCCI_EXPECTED_KERNEL", "")
     expected_notes = os.environ.get("MTK_CCCI_EXPECTED_NOTES_SHA256", "")
     if not expected_release or len(expected_notes) != 64:
@@ -115,20 +176,20 @@ def preflight():
             raise RuntimeError(f"missing device node: {name}")
 
     vendor = Path(os.environ.get("MTK_CCCI_VENDOR_ROOT", "/mnt/vendor"))
-    protected = [vendor / name for name in PROTECTED]
-    for name, label in PROTECTED.items():
+    mounts = {**PROTECTED, "mcf_ota": "mcf_ota_a"}
+    protected = [vendor / name for name in mounts]
+    for name, label in mounts.items():
         target = vendor / name
         result = subprocess.run(
             ["findmnt", "--json", "--output", "TARGET,SOURCE,OPTIONS", "--mountpoint", str(target)],
             capture_output=True, text=True, check=True,
         )
         validate_mount(json.loads(result.stdout), target, Path("/dev/disk/by-partlabel") / label)
-    for variable in ("MDINIT_OVERLAY_ROOT", "CCCI_EVIDENCE_DIR", "MTK_CCCI_PRIVATE_ROOT"):
+    for variable in ("MDINIT_OVERLAY_ROOT", "MTK_CCCI_PRIVATE_ROOT"):
         value = os.environ.get(variable, "")
         if not value or not Path(value).is_absolute():
             raise RuntimeError(f"an explicit absolute {variable} is required")
         validate_write_root(value, protected)
-    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
 
 
 def main(argv=None):
@@ -137,19 +198,24 @@ def main(argv=None):
     parser.add_argument("--version", action="version", version="mtk-ccci-userspace 0.1.0")
     args = parser.parse_args(argv)
     try:
-        boot = preflight()
-        if args.check:
-            print(f"preflight passed for boot {boot}; modem not started")
-            return 0
+        board = os.environ.get("MTK_CCCI_BOARD")
+        if board not in {"qqcandy", "rubens"}:
+            raise RuntimeError("select an explicit MTK_CCCI_BOARD profile (rubens or qqcandy)")
+        if os.geteuid() != 0:
+            raise RuntimeError("modem owner requires root")
         os.umask(0o077)
-        runtime = Path("/run/mtk-ccci")
-        runtime.mkdir(mode=0o700, exist_ok=True)
-        with (runtime / "owner.lock").open("a") as lock:
+        RUN.mkdir(mode=0o700, exist_ok=True)
+        with (RUN / "owner.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if preflight() != boot:
-                raise RuntimeError("boot changed after preflight")
-            sys.argv = [str(Path(__file__).with_name("mdinit.py"))]
-            runpy.run_path(sys.argv[0], run_name="__main__")
+            if board == "rubens":
+                rubens_mount_sources(rubens_preflight())
+            else:
+                qqcandy_preflight()
+            if args.check:
+                print("Preflight passed. Modem remains idle.")
+                return 0
+            os.set_inheritable(lock.fileno(), True)
+            os.execv(sys.executable, [sys.executable, "-B", str(HERE / "mdinit.py")])
         return 0
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"CCCI owner refused: {error}", file=sys.stderr)

@@ -23,5 +23,5 @@ def test_no_credentials_or_device_identity():
 
 def test_private_paths_are_configurable():
     assert "MDINIT_OVERLAY_ROOT" in SOURCE
-    assert "CCCI_EVIDENCE_DIR" in SOURCE
+    assert "MTK_CCCI_PRIVATE_ROOT" in SOURCE
     assert "MTK_CCCI_PROPERTY_TABLE" in SOURCE

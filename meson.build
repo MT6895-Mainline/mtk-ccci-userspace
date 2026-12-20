@@ -9,6 +9,7 @@ install_data(
   'src/mtk_ccci_userspace/mdinit.py',
   'src/mtk_ccci_userspace/qqc_rpc_sar.py',
   'src/mtk_ccci_userspace/start_owner.py',
+  'src/mtk_ccci_userspace/rubens.properties',
   # pearl (MT6895 Xiaomi) bring-up helpers
   'src/mtk_ccci_userspace/at_cfun.py',
   'src/mtk_ccci_userspace/data_up.py',
@@ -38,4 +39,8 @@ test('offline-protocols', python,
 install_data(
   'tools/mipc-test.py',
   install_dir: ccci_share / 'tools',
+)
+
+test('rubens-profile', python,
+  args: [meson.current_source_dir() / 'tests/test_rubens.py'],
 )

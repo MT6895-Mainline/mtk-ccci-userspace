@@ -22,8 +22,7 @@ is answered exactly as Android property_get answers an unset property: return 0
 and an empty (NUL-only) string.  A value can be supplied without code changes
 via `/etc/mtk-ccci/md_sys_props.conf` (`name=value` lines).
 
-No NV/filesystem writes except bounded diagnostic packet evidence under EVID.
-Unknown RPCs are captured but deliberately not given fabricated replies.
+No packet dumps are written. Unknown RPCs are left unanswered.
 """
 import os
 import struct
@@ -92,7 +91,7 @@ def _prop_reply(request, data0, channel, reserved, op, blocks):
     raw = value.encode('utf-8')
     out = [struct.pack('<i', len(raw)), raw + b'\x00']
     reply = _frame(request, channel, data0, reserved, op, out)
-    return reply, 'property=%r value=%r ret=%d' % (name, value, len(raw))
+    return reply, 'property reply length=%d' % len(raw)
 
 
 def _sar_reply(request, data0, channel, reserved, op, blocks):
@@ -116,7 +115,7 @@ def rpc_reply(request):
     return None
 
 
-def rpc_reader(fd, evidence_dir, log):
+def rpc_reader(fd, log):
     n = 0
     while True:
         try:
@@ -130,11 +129,7 @@ def rpc_reader(fd, evidence_dir, log):
             log('RPC reader EOF')
             return
         n += 1
-        path = os.path.join(evidence_dir, 'rpc_req_%03d.bin' % n)
-        with open(path, 'wb') as out:
-            out.write(raw)
         op = struct.unpack_from('<I', raw, 16)[0] if len(raw) >= 20 else -1
-        log('RPC-REQ #%d len=%d op=0x%x raw=%s' % (n, len(raw), op, raw.hex()))
         try:
             result = rpc_reply(raw)
         except ValueError as exc:
@@ -143,9 +138,7 @@ def rpc_reader(fd, evidence_dir, log):
         if result is None:
             log('RPC-UNHANDLED #%d op=0x%x (no synthetic response)' % (n, op))
             continue
-        reply, note = result
-        with open(os.path.join(evidence_dir, 'rpc_rep_%03d.bin' % n), 'wb') as out:
-            out.write(reply)
+        reply, _ = result
         try:
             sent = os.write(fd, reply)
         except OSError as exc:
@@ -154,5 +147,3 @@ def rpc_reader(fd, evidence_dir, log):
         if sent != len(reply):
             log('RPC-REPLY #%d short write %d/%d; stopped' % (n, sent, len(reply)))
             return
-        log('RPC-REPLY #%d op=0xffff%04x %s bytes=%d raw=%s'
-            % (n, op, note, sent, reply.hex()))

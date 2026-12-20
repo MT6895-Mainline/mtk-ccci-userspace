@@ -35,7 +35,7 @@ def sandbox(root):
     overlay.mkdir()
     namespace.update(
         FSD_DIRS={key: str(value) for key, value in directories.items()},
-        OVERLAY=str(overlay), EVID=str(root / "evidence"),
+        OVERLAY=str(overlay),
         WH_DIR=str(overlay / ".wh"), hlock=threading.Lock(),
         libc=ctypes.CDLL("libc.so.6", use_errno=True), log=lambda message: None,
     )

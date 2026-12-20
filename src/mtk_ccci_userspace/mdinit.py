@@ -72,7 +72,7 @@
 # redirected to a writable overlay so the modem-visible contract holds without
 # touching stock partitions.  Reads always come from the real stock file.
 import time
-import ctypes, os, fcntl, struct, sys, time, signal, threading, binascii, mmap, select, glob, stat
+import ctypes, os, fcntl, struct, sys, time, signal, threading, mmap, select, glob, stat
 import fnmatch
 
 __version__ = "0.1.0"
@@ -80,24 +80,9 @@ __version__ = "0.1.0"
 libc = ctypes.CDLL("libc.so.6", use_errno=True)
 libc.prctl(15, b"ccci_mdinit", 0, 0, 0)
 
-EVID = os.environ.get("CCCI_EVIDENCE_DIR", "/run/mtk-ccci/evidence")
-# v873 EXPERIMENT -- single variable, rollback = this one line: the overlay/COW
-# root is now CONFIGURABLE and defaults to a PERSISTENT directory under the Arch
-# root, so the modem's NV write-backs survive a reboot exactly like stock (whose
-# ccci_fsd writes the real, persistent nvdata partition) instead of vanishing
-# from tmpfs every boot.  Basis: E1 proved the modem itself maintains
-# Z:\NVRAM/NVD_DATA\CK00_000 (hiding it => assert at 28.6 s); the v826/v830
-# "inert" verdict predates a boot NV chain that now reaches the first wave.  The
-# read-only NV base is NOT touched by this: only the COW/overlay root moves.
-#   MDINIT_OVERLAY_ROOT=/run/qqc_fs_overlay  => exact pre-v873 tmpfs behaviour.
-# +B1 (merged into this file): a persistent root ALONE is not enough -- cow_map
-# lives only in memory, so after a restart every promoted file would fall back
-# to base and its first write would re-copy base OVER the persisted promotion
-# (offline-proven).  cow_map_rebuild() below re-links OVERLAY/cow/* at startup;
-# it is GATED OFF for the legacy root so the line above stays byte-exact.
+# Backing partitions are read-only. Rubens supplies a per-boot overlay under /run.
 OVERLAY_LEGACY = "/run/qqc_fs_overlay"
 OVERLAY = os.environ.get("MDINIT_OVERLAY_ROOT", "/var/lib/mtk-ccci/overlay")
-os.makedirs(EVID, exist_ok=True)
 T0 = time.monotonic()
 
 # Drive -> AP directory.  DEVICE-AUTHORITATIVE, from the stock partitions.
@@ -318,19 +303,6 @@ def fs_error_from_errno(e):
 
 
 WHENCE = {0: os.SEEK_SET, 1: os.SEEK_CUR, 2: os.SEEK_END}
-FS_OP_NAMES = {0x1001: "Open", 0x1002: "Seek", 0x1003: "Read", 0x1004: "Write",
-               0x1005: "Close", 0x1006: "CloseAll", 0x1007: "CreateDir", 0x1010: "GetAttributes", 0x1009: "GetFileSize",
-               0x100a: "GetFolderSize", 0x100b: "Rename", 0x100d: "Count",
-               0x100e: "GetDiskInfo", 0x100f: "Delete", 0x1011: "OpenHint",
-               0x1015: "LockFAT", 0x1017: "ShutDown", 0x1018: "XDelete",
-               0x1019: "ClearDiskFlag", 0x101b: "GetClusterSize",
-               0x101d: "OTPWrite", 0x101e: "OTPRead", 0x101f: "OTPQueryLength",
-               0x1020: "OTPLock", 0x1021: "Restore", 0x1023: "Bin_Region_Access",
-               0x100c: "Move", 0x1012: "FindFirst", 0x1013: "FindNext",
-               0x1014: "FindClose", 0x1022: "CMPT_Read",
-               0x1024: "CMPT_Write", 0x1025: "GetFileDetail",
-               0x1016: "UnlockAll", 0x101a: "GetDrive",
-               0x101c: "SetDiskFlag"}
 
 handles = {}          # idx (1-based) -> {"fd","path","overlay","pos","promoted","src"}
 hlock = threading.Lock()
@@ -399,6 +371,9 @@ def uptime():
 
 
 def log(msg):
+    # Do not emit raw RPC frames, NV data or subscriber identifiers.
+    if not msg.startswith(("DO_START_MD ret", "SET_BOOT_DATA ret", "FS reader:", "RPC reader stopped:")):
+        return
     print("[up=%10.6f t+%8.3f] %s" % (uptime(), time.monotonic() - T0, msg),
           flush=True)
 
@@ -457,34 +432,6 @@ rpc_fd = None
 
 
 CCCI_IOC_DO_STOP_MD = (0x43 << 8) | 12    # _IO("C", 12)
-# PEARL-MDRECOVER-1: ccci_mdinit calls these in its exception path; our
-# owner never did, so after the (normal, Android-also-has-it)
-# custom_nvram_sec assert the modem stayed in EXCEPTION forever while
-# Android's mdinit restarted it and settled.  Verified by disassembling
-# the stock binary: ioctl _IO('C',12) DO_STOP_MD, _IO('C',45)
-# RESET_MD1_MD3_PCCIF, _IO('C',13) DO_START_MD appear repeatedly.
-CCCI_IOC_RESET_MD1_MD3_PCCIF = (0x43 << 8) | 45   # _IO("C", 45)
-# PEARL-MDRECOVER-4: DO_STOP_MD only parks the modem's state machine back
-# in BOOTING (5 -> 7 -> 1) without re-running fsm_routine_boot, so the modem
-# never reaches HS1.  DO_MD_RST is the hard reset that makes the FSM run the
-# full boot sequence again.  Default = use DO_MD_RST; set
-# PEARL_MDRECOVER_USERST=0 to go back to DO_STOP_MD.
-CCCI_IOC_DO_MD_RST = (0x43 << 8) | 6   # _IO("C", 6)
-# PEARL-MDRECOVER-5: CCCI_IOC_MD_RESET (C,0) is the one that matters.  In
-# ccci_fsm_ioctl.c it sends CCCI_MD_MSG_RESET_REQUEST and injects
-# MD_STA_EV_RESET_REQUEST -- i.e. it makes the FSM run its full boot again.
-# DO_STOP_MD (C,12) only appends CCCI_COMMAND_STOP, which is why the modem
-# was parked in BOOTING (5 -> 7 -> 1) and never reached HS1.  DO_MD_RST (C,6)
-# is not implemented in this tree (ENOTTY).  Default = MD_RESET.
-CCCI_IOC_MD_RESET = (0x43 << 8) | 0   # _IO("C", 0)
-# PEARL-SIMLOCK-1: ccci_mdinit calls CCCI_IOC_SIM_LOCK_RANDOM_PATTERN
-# (_IOW('C',46,unsigned int), 0x4004432e).  The kernel handler is
-#   case SIM_LOCK_RANDOM_PATTERN:
-#       fsm_monitor_send_message(md_id, CCCI_MD_MSG_RANDOM_PATTERN, 0);
-# i.e. it pushes CCCI_MD_MSG_RANDOM_PATTERN at the modem and IGNORES the
-# ioctl argument.  This owner never issued it, so the modem never saw that
-# message -- and custom_nvram_sec (the IMEI / SIM-lock security module) is
-# exactly the code that asserts here with para0 = -1001.
 CCCI_IOC_SIM_LOCK_RANDOM_PATTERN = 0x4004432e   # _IOW("C", 46, unsigned int)
 
 
@@ -526,7 +473,6 @@ def md_stop_hw():
 
 
 def bye(signum, frame):
-    log("signal %d: stopping modem hardware, then closing fds" % signum)
     try:
         md_stop_hw()
     except Exception as e:
@@ -960,7 +906,6 @@ def join_fs_fragment(pending, data):
 
 
 def fs_reader():
-    n = 0
     pending = b""
     while True:
         try:
@@ -980,28 +925,12 @@ def fs_reader():
                 break
             req = pending[:used]
             pending = pending[used:]
-            n += 1
             try:
-                with open(os.path.join(EVID, "fs_req_%03d.bin" % n), "wb") as f:
-                    f.write(req)
-            except OSError as e:
-                log("FS-REQ #%d blob write failed: %s" % (n, e))
-            try:
-                handle_one(n, req)
-            except Exception as e:  # never let one request kill the responder
-                import traceback
-                log("FS-REQ #%d HANDLER EXCEPTION: %r" % (n, e))
-                log(traceback.format_exc())
-                # fix-lid: an exception used to leave this request UNANSWERED --
-                # logged, but the modem's synchronous FS client waits forever.
-                # Answer with the authoritative FS_PARAM_ERROR (LEAKED FACT 2.4)
-                # whenever the frame parses and the op is in the 0x10xx FS range;
-                # stock sets the same precedent for an op it cannot serve
-                # (0x1023 handler hardcodes -2 at 0x18fe8).
-                if fallback_reply(req):
-                    log("FS-REQ #%d fallback reply sent (-> -2)" % n)
-
-    return
+                handle_one(req)
+            except Exception as exc:
+                # Do not leave a synchronous request unanswered or log its contents.
+                log("FS reader: request failed (%s)" % type(exc).__name__)
+                fallback_reply(req)
 
 
 # ---------------------------------------------------- deletion whiteouts (fix-lid)
@@ -1159,10 +1088,7 @@ def do_cmpt_read(mpath, desc):
         # instead of "file absent" (dev_err_code_translate(-9) = 0x1001).
         status = FS_FILE_NOT_FOUND
         note += " absent"
-    extra = ("path=%r ap=%s(%s) size=%d steps=0x%x cap=%d off=%d len=%d "
-             "got=%d dst1=0x%08x dst2=0x%08x addr3=0x%08x head=%s"
-             % (mpath, ap, note, size, steps, cap, off, ln, len(data),
-                dst1, dst2, addr3, binascii.hexlify(data[:32]).decode()))
+    extra = "read %d bytes, status=%d" % (len(data), status)
     # E2': ret[0] IS the "completed ops" bitmap (NVRAM_FS_CMPT_* bits), not an
     # echo -- the modem's ccci_fs_get_buff() gates the copy of every reply LV on
     # it (GETFILESIZE->FileSize, READ->Read+Data).  On success the completed set
@@ -2006,228 +1932,162 @@ def do_refuse_write(op_name, mpath):
     return FS_ACCESS_DENIED, "%s path=%r -> -16 FS_ACCESS_DENIED (refused)" % (op_name, mpath)
 
 
-def handle_one(n, data):
-    if True:
-        p = parse_req(data)
-        if p is None:
-            log("FS-REQ #%d len=%d UNPARSEABLE hex=%s"
-                % (n, len(data), binascii.hexlify(data).decode()))
-            return
-        op, nb, blks = p
-        log("FS-REQ #%d len=%d op=0x%04x(%s) nblocks=%d"
-            % (n, len(data), op, FS_OP_NAMES.get(op, "?"), nb))
-        for i, b in enumerate(blks):
-            log("   blk%d len=%d raw=%s" % (i, len(b), binascii.hexlify(b).decode()))
-
-        reply = None
-        if op == FS_OP_OPEN and len(blks) >= 2:
-            mpath = wcs2cs(blks[0])
-            mode = struct.unpack_from("<I", blks[1] + b"\0\0\0\0", 0)[0]
-            log("   OPEN path=%r" % mpath)
-            h, extra = do_open(mpath, mode)
-            if extra:
-                log("   OPEN %s" % extra)
-            log("   OPEN reply handle=%d" % h)
-            reply = build_reply(data, op, [struct.pack("<i", h)])
-        elif op == FS_OP_SEEK and len(blks) >= 3:
-            h = struct.unpack_from("<i", blks[0] + b"\0\0\0\0", 0)[0]
-            off = struct.unpack_from("<i", blks[1] + b"\0\0\0\0", 0)[0]
-            whence = struct.unpack_from("<I", blks[2] + b"\0\0\0\0", 0)[0]
-            res, extra = do_seek(h, off, whence)
-            log("   SEEK %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", res)])
-        elif op == FS_OP_READ and len(blks) >= 2:
-            h = struct.unpack_from("<i", blks[0] + b"\0\0\0\0", 0)[0]
-            ln = struct.unpack_from("<i", blks[1] + b"\0\0\0\0", 0)[0]
-            st, nread, payload, extra = do_read(h, ln)
-            log("   READ %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", st),
-                                           struct.pack("<I", nread), payload])
-        elif op == FS_OP_WRITE and len(blks) >= 3:
-            h = struct.unpack_from("<i", blks[0] + b"\0\0\0\0", 0)[0]
-            ln = struct.unpack_from("<i", blks[2] + b"\0\0\0\0", 0)[0]
-            st, written, extra = do_write(h, blks[1], ln)
-            log("   WRITE %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", st),
-                                           struct.pack("<i", written)])
-        elif op == FS_OP_CLOSE and len(blks) >= 1:
-            h = struct.unpack_from("<i", blks[0] + b"\0\0\0\0", 0)[0]
-            st, extra = do_close(h)
-            log("   CLOSE %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", st)])
-        elif op == FS_OP_GET_SIZE and len(blks) >= 1:
-            h = struct.unpack_from("<i", blks[0] + b"\0\0\0\0", 0)[0]
-            st, size, extra = do_getsize(h)
-            log("   GETSIZE handle=%d status=%d size=%d (%s)" % (h, st, size, extra))
-            reply = build_reply(data, op,
-                                [struct.pack("<i", st), struct.pack("<I", size)])
-        elif op == FS_OP_GETATTR and len(blks) >= 1:
-            val, extra = do_getattr(wcs2cs(blks[0]))
-            log("   GETATTR %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", val)])
-        elif op == FS_OP_GET_DETAIL and len(blks) >= 1:
-            mpath = wcs2cs(blks[0])
-            st, detail, extra = do_getfiledetail(mpath)
-            log("   GETDETAIL %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", st), detail])
-        elif op == FS_OP_GET_DRIVE and len(blks) >= 3:
-            a0 = struct.unpack_from("<I", blks[0] + b"\0\0\0\0", 0)[0]
-            a1 = struct.unpack_from("<I", blks[1] + b"\0\0\0\0", 0)[0]
-            a2 = struct.unpack_from("<I", blks[2] + b"\0\0\0\0", 0)[0]
-            val, extra = do_getdrive(a0, a1, a2)
-            log("   GETDRIVE %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", val)])
-        elif op == FS_OP_UNLOCK_ALL:
-            log("   UNLOCKALL -> 1 (stock 0x194bc)")
-            reply = build_reply(data, op, [struct.pack("<i", 1)])
-        elif op == FS_OP_SET_DISK_FLAG:
-            val, extra = do_setdiskflag()
-            log("   SETDISKFLAG %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", val)])
-        elif op == FS_OP_MKDIR and len(blks) >= 1:
-            res, extra = do_mkdir(wcs2cs(blks[0]))
-            log("   MKDIR %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", res)])
-        elif op == FS_OP_MOVE and len(blks) >= 3:
-            msrc = wcs2cs(blks[0])
-            mdst = wcs2cs(blks[1])
-            fl = struct.unpack_from("<I", blks[2] + b"\0\0\0\0", 0)[0]
-            res, extra = do_move(msrc, mdst, fl)
-            log("   MOVE %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", res)])
-        elif op == FS_OP_CMPT_WRITE and len(blks) >= 3:
-            mpath = wcs2cs(blks[0])
-            blocks, extra = do_cmpt_write(mpath, blks[1], blks[2])
-            log("   CMPT_WRITE %s" % extra)
-            reply = build_reply(data, op, blocks)
-        elif op == FS_OP_CMPT_READ and len(blks) >= 2:
-            mpath = wcs2cs(blks[0])
-            blocks, extra = do_cmpt_read(mpath, blks[1])
-            log("   CMPT_READ [DIAGNOSTIC APPROXIMATION] %s" % extra)
-            reply = build_reply(data, op, blocks)
-        elif op == FS_OP_FIND_FIRST and len(blks) >= 4:
-            _ra = blks[1][0] if blks[1] else 0
-            _fa = blks[2][0] if blks[2] else 0
-            _cap = struct.unpack_from("<I", blks[3] + b"\0\0\0\0", 0)[0]
-            h, entry, name, extra = do_find_first(wcs2cs(blks[0]), _ra, _fa, _cap)
-            log("   FINDFIRST %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", h), entry, name])
-        elif op == FS_OP_FIND_NEXT and len(blks) >= 2:
-            _h = struct.unpack_from("<i", blks[0] + b"\0\0\0\0", 0)[0]
-            _cap = struct.unpack_from("<I", blks[1] + b"\0\0\0\0", 0)[0]
-            st, entry, name, extra = do_find_next(_h, _cap)
-            log("   FINDNEXT %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", st), entry, name])
-        elif op == FS_OP_FIND_CLOSE:
-            _h = struct.unpack_from("<i", blks[0] + b"\0\0\0\0", 0)[0] if blks else 0
-            res, extra = do_find_close(_h)
-            log("   FINDCLOSE %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", res)])
-        elif op == FS_OP_CLOSE_ALL:
-            st, extra = do_close_all()
-            log("   CLOSEALL %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", st)])
-        elif op == FS_OP_SHUTDOWN:
-            extra = do_shutdown()
-            log("   SHUTDOWN %s" % extra)
-            reply = build_reply(data, op, [])           # stock 0x194fc: nblocks=0
-        elif op == FS_OP_DELETE and len(blks) >= 1:
-            st, extra = do_delete(wcs2cs(blks[0]))
-            log("   DELETE %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", st)])
-        elif op == FS_OP_REMOVE_DIR and len(blks) >= 1:
-            st, extra = do_remove_dir(wcs2cs(blks[0]))
-            log("   REMOVEDIR %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", st)])
-        elif op == FS_OP_RENAME and len(blks) >= 2:
-            st, extra = do_rename(wcs2cs(blks[0]), wcs2cs(blks[1]))
-            log("   RENAME %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", st)])
-        elif op == FS_OP_OPEN_HINT and len(blks) >= 3:
-            _fl = struct.unpack_from("<I", blks[1] + b"\0\0\0\0", 0)[0]
-            st, hint, extra = do_open_hint(wcs2cs(blks[0]), _fl, blks[2])
-            log("   OPENHINT %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", st), hint])
-        elif op == FS_OP_GET_DISK_INFO and len(blks) >= 1:
-            _fl = struct.unpack_from("<I", blks[1] + b"\0\0\0\0", 0)[0] if len(blks) >= 2 else 0
-            st, info84, extra = do_get_disk_info(wcs2cs(blks[0]), _fl)
-            log("   GETDISKINFO %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", st), info84])
-        elif op == FS_OP_GET_FOLDER_SIZE and len(blks) >= 1:
-            _a = struct.unpack_from("<I", blks[1] + b"\0\0\0\0", 0)[0] if len(blks) >= 2 else 0
-            val, extra = do_get_folder_size(wcs2cs(blks[0]), _a)
-            log("   GETFOLDERSIZE %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", val)])
-        elif op == FS_OP_COUNT and len(blks) >= 1:
-            _a = struct.unpack_from("<I", blks[1] + b"\0\0\0\0", 0)[0] if len(blks) >= 2 else 0
-            val, extra = do_count(wcs2cs(blks[0]), _a)
-            log("   COUNT %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", val)])
-        elif op == FS_OP_LOCK_FAT:
-            val, extra = do_lock_fat()
-            log("   LOCKFAT %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", val)])
-        elif op == FS_OP_CLEAR_DISK_FLAG:
-            val, extra = do_clear_disk_flag()
-            log("   CLEARDISKFLAG %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", val)])
-        elif op == FS_OP_GET_CLUSTER_SIZE and len(blks) >= 1:
-            _a = struct.unpack_from("<I", blks[0] + b"\0\0\0\0", 0)[0]
-            val, extra = do_get_cluster_size(_a)
-            log("   GETCLUSTERSIZE %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", val)])
-        elif op == FS_OP_BIN_REGION and len(blks) >= 1:
-            _a = struct.unpack_from("<I", blks[0] + b"\0\0\0\0", 0)[0]
-            val, extra = do_bin_region(_a)
-            log("   BINREGION %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", val)])
-        elif op == FS_OP_XDELETE and len(blks) >= 1:
-            val, extra = do_refuse_write("XDELETE", wcs2cs(blks[0]))
-            log("   XDELETE %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", val)])
-        elif op == FS_OP_RESTORE:
-            val, extra = do_refuse_write("RESTORE", wcs2cs(blks[0]) if blks else "")
-            log("   RESTORE %s" % extra)
-            reply = build_reply(data, op, [struct.pack("<i", val)])
-        elif op in (FS_OP_OTP_WRITE, FS_OP_OTP_LOCK):
-            log("   %s -> -2 (not implemented; stock shape nb=1 [4])"
-                % FS_OP_NAMES.get(op, "?"))
-            reply = build_reply(data, op, [struct.pack("<i", FS_PARAM_ERROR)])
-        elif op == FS_OP_OTP_QUERY_LEN:
-            log("   OTPQUERYLENGTH -> -2 (not implemented; stock 0x1964c shape nb=2 [4,4])")
-            reply = build_reply(data, op, [struct.pack("<i", FS_PARAM_ERROR),
-                                          struct.pack("<I", 0)])
-        elif op == FS_OP_OTP_READ and len(blks) >= 4:
-            _n = struct.unpack_from("<I", blks[3] + b"\0\0\0\0", 0)[0]
-            # stock 0x195f8 replies nb=2 [4, len-req]; we send len 0 in block1 so
-            # no zero-filled buffer can be mistaken for real OTP content.
-            log("   OTPREAD len-req=%d -> -2 (not implemented; block1 sent empty)" % _n)
-            reply = build_reply(data, op, [struct.pack("<i", FS_PARAM_ERROR), b""])
-        else:
-            # fix-lid: this used to be a SILENT drop ("-> NOT IMPLEMENTED ... NO
-            # REPLY"), which stalls the modem's synchronous FS client forever for
-            # any op we lack -- exactly what happened to 0x1017 ShutDown
-            # (LAST-REPLY-AUDIT.md:122).  Every op in the authoritative 0x10xx FS
-            # range now gets an answer; stock sets the precedent by hardcoding -2
-            # for the unhandled 0x1023 (0x18fe8).
-            if 0x1000 <= op <= 0x10FF:
-                log("   -> UNHANDLED op=0x%04x: replied -2 FS_PARAM_ERROR "
-                    "(nb=1 [4]) instead of dropping the request" % op)
-                reply = build_reply(data, op, [struct.pack("<i", FS_PARAM_ERROR)])
-            else:
-                log("   -> OUT-OF-RANGE op=0x%04x: no reply (not an FS opcode)" % op)
-
-        if reply is None:
-            return
-        log("REPLY frame len=%d hex=%s" % (len(reply), binascii.hexlify(reply).decode()))
-        with open(os.path.join(EVID, "fs_rep_%03d.bin" % n), "wb") as f:
-            f.write(reply)
-        try:
-            w, npkt = send_reply(reply, reply[16:20])
-            log("REPLY os.write returned %d in %d packet(s) (errno=%s)"
-                % (w, npkt, ctypes.get_errno()))
-        except OSError as e:
-            log("REPLY os.write FAILED: %s" % e)
+def handle_one(data):
+    parsed = parse_req(data)
+    if parsed is None:
+        return
+    op, _, blks = parsed
+    if op == FS_OP_OPEN and len(blks) >= 2:
+        mpath = wcs2cs(blks[0])
+        mode = struct.unpack_from("<I", blks[1] + b"\0\0\0\0", 0)[0]
+        h, _ = do_open(mpath, mode)
+        reply = build_reply(data, op, [struct.pack("<i", h)])
+    elif op == FS_OP_SEEK and len(blks) >= 3:
+        h = struct.unpack_from("<i", blks[0] + b"\0\0\0\0", 0)[0]
+        off = struct.unpack_from("<i", blks[1] + b"\0\0\0\0", 0)[0]
+        whence = struct.unpack_from("<I", blks[2] + b"\0\0\0\0", 0)[0]
+        res, _ = do_seek(h, off, whence)
+        reply = build_reply(data, op, [struct.pack("<i", res)])
+    elif op == FS_OP_READ and len(blks) >= 2:
+        h = struct.unpack_from("<i", blks[0] + b"\0\0\0\0", 0)[0]
+        ln = struct.unpack_from("<i", blks[1] + b"\0\0\0\0", 0)[0]
+        st, nread, payload, _ = do_read(h, ln)
+        reply = build_reply(data, op, [struct.pack("<i", st),
+                                       struct.pack("<I", nread), payload])
+    elif op == FS_OP_WRITE and len(blks) >= 3:
+        h = struct.unpack_from("<i", blks[0] + b"\0\0\0\0", 0)[0]
+        ln = struct.unpack_from("<i", blks[2] + b"\0\0\0\0", 0)[0]
+        st, written, _ = do_write(h, blks[1], ln)
+        reply = build_reply(data, op, [struct.pack("<i", st),
+                                       struct.pack("<i", written)])
+    elif op == FS_OP_CLOSE and len(blks) >= 1:
+        h = struct.unpack_from("<i", blks[0] + b"\0\0\0\0", 0)[0]
+        st, _ = do_close(h)
+        reply = build_reply(data, op, [struct.pack("<i", st)])
+    elif op == FS_OP_GET_SIZE and len(blks) >= 1:
+        h = struct.unpack_from("<i", blks[0] + b"\0\0\0\0", 0)[0]
+        st, size, _ = do_getsize(h)
+        reply = build_reply(data, op,
+                            [struct.pack("<i", st), struct.pack("<I", size)])
+    elif op == FS_OP_GETATTR and len(blks) >= 1:
+        val, _ = do_getattr(wcs2cs(blks[0]))
+        reply = build_reply(data, op, [struct.pack("<i", val)])
+    elif op == FS_OP_GET_DETAIL and len(blks) >= 1:
+        mpath = wcs2cs(blks[0])
+        st, detail, _ = do_getfiledetail(mpath)
+        reply = build_reply(data, op, [struct.pack("<i", st), detail])
+    elif op == FS_OP_GET_DRIVE and len(blks) >= 3:
+        a0 = struct.unpack_from("<I", blks[0] + b"\0\0\0\0", 0)[0]
+        a1 = struct.unpack_from("<I", blks[1] + b"\0\0\0\0", 0)[0]
+        a2 = struct.unpack_from("<I", blks[2] + b"\0\0\0\0", 0)[0]
+        val, _ = do_getdrive(a0, a1, a2)
+        reply = build_reply(data, op, [struct.pack("<i", val)])
+    elif op == FS_OP_UNLOCK_ALL:
+        reply = build_reply(data, op, [struct.pack("<i", 1)])
+    elif op == FS_OP_SET_DISK_FLAG:
+        val, _ = do_setdiskflag()
+        reply = build_reply(data, op, [struct.pack("<i", val)])
+    elif op == FS_OP_MKDIR and len(blks) >= 1:
+        res, _ = do_mkdir(wcs2cs(blks[0]))
+        reply = build_reply(data, op, [struct.pack("<i", res)])
+    elif op == FS_OP_MOVE and len(blks) >= 3:
+        msrc = wcs2cs(blks[0])
+        mdst = wcs2cs(blks[1])
+        fl = struct.unpack_from("<I", blks[2] + b"\0\0\0\0", 0)[0]
+        res, _ = do_move(msrc, mdst, fl)
+        reply = build_reply(data, op, [struct.pack("<i", res)])
+    elif op == FS_OP_CMPT_WRITE and len(blks) >= 3:
+        mpath = wcs2cs(blks[0])
+        blocks, _ = do_cmpt_write(mpath, blks[1], blks[2])
+        reply = build_reply(data, op, blocks)
+    elif op == FS_OP_CMPT_READ and len(blks) >= 2:
+        mpath = wcs2cs(blks[0])
+        blocks, _ = do_cmpt_read(mpath, blks[1])
+        reply = build_reply(data, op, blocks)
+    elif op == FS_OP_FIND_FIRST and len(blks) >= 4:
+        _ra = blks[1][0] if blks[1] else 0
+        _fa = blks[2][0] if blks[2] else 0
+        _cap = struct.unpack_from("<I", blks[3] + b"\0\0\0\0", 0)[0]
+        h, entry, name, _ = do_find_first(wcs2cs(blks[0]), _ra, _fa, _cap)
+        reply = build_reply(data, op, [struct.pack("<i", h), entry, name])
+    elif op == FS_OP_FIND_NEXT and len(blks) >= 2:
+        _h = struct.unpack_from("<i", blks[0] + b"\0\0\0\0", 0)[0]
+        _cap = struct.unpack_from("<I", blks[1] + b"\0\0\0\0", 0)[0]
+        st, entry, name, _ = do_find_next(_h, _cap)
+        reply = build_reply(data, op, [struct.pack("<i", st), entry, name])
+    elif op == FS_OP_FIND_CLOSE:
+        _h = struct.unpack_from("<i", blks[0] + b"\0\0\0\0", 0)[0] if blks else 0
+        res, _ = do_find_close(_h)
+        reply = build_reply(data, op, [struct.pack("<i", res)])
+    elif op == FS_OP_CLOSE_ALL:
+        st, _ = do_close_all()
+        reply = build_reply(data, op, [struct.pack("<i", st)])
+    elif op == FS_OP_SHUTDOWN:
+        do_shutdown()
+        reply = build_reply(data, op, [])           # stock 0x194fc: nblocks=0
+    elif op == FS_OP_DELETE and len(blks) >= 1:
+        st, _ = do_delete(wcs2cs(blks[0]))
+        reply = build_reply(data, op, [struct.pack("<i", st)])
+    elif op == FS_OP_REMOVE_DIR and len(blks) >= 1:
+        st, _ = do_remove_dir(wcs2cs(blks[0]))
+        reply = build_reply(data, op, [struct.pack("<i", st)])
+    elif op == FS_OP_RENAME and len(blks) >= 2:
+        st, _ = do_rename(wcs2cs(blks[0]), wcs2cs(blks[1]))
+        reply = build_reply(data, op, [struct.pack("<i", st)])
+    elif op == FS_OP_OPEN_HINT and len(blks) >= 3:
+        _fl = struct.unpack_from("<I", blks[1] + b"\0\0\0\0", 0)[0]
+        st, hint, _ = do_open_hint(wcs2cs(blks[0]), _fl, blks[2])
+        reply = build_reply(data, op, [struct.pack("<i", st), hint])
+    elif op == FS_OP_GET_DISK_INFO and len(blks) >= 1:
+        _fl = struct.unpack_from("<I", blks[1] + b"\0\0\0\0", 0)[0] if len(blks) >= 2 else 0
+        st, info84, _ = do_get_disk_info(wcs2cs(blks[0]), _fl)
+        reply = build_reply(data, op, [struct.pack("<i", st), info84])
+    elif op == FS_OP_GET_FOLDER_SIZE and len(blks) >= 1:
+        _a = struct.unpack_from("<I", blks[1] + b"\0\0\0\0", 0)[0] if len(blks) >= 2 else 0
+        val, _ = do_get_folder_size(wcs2cs(blks[0]), _a)
+        reply = build_reply(data, op, [struct.pack("<i", val)])
+    elif op == FS_OP_COUNT and len(blks) >= 1:
+        _a = struct.unpack_from("<I", blks[1] + b"\0\0\0\0", 0)[0] if len(blks) >= 2 else 0
+        val, _ = do_count(wcs2cs(blks[0]), _a)
+        reply = build_reply(data, op, [struct.pack("<i", val)])
+    elif op == FS_OP_LOCK_FAT:
+        val, _ = do_lock_fat()
+        reply = build_reply(data, op, [struct.pack("<i", val)])
+    elif op == FS_OP_CLEAR_DISK_FLAG:
+        val, _ = do_clear_disk_flag()
+        reply = build_reply(data, op, [struct.pack("<i", val)])
+    elif op == FS_OP_GET_CLUSTER_SIZE and len(blks) >= 1:
+        _a = struct.unpack_from("<I", blks[0] + b"\0\0\0\0", 0)[0]
+        val, _ = do_get_cluster_size(_a)
+        reply = build_reply(data, op, [struct.pack("<i", val)])
+    elif op == FS_OP_BIN_REGION and len(blks) >= 1:
+        _a = struct.unpack_from("<I", blks[0] + b"\0\0\0\0", 0)[0]
+        val, _ = do_bin_region(_a)
+        reply = build_reply(data, op, [struct.pack("<i", val)])
+    elif op == FS_OP_XDELETE and len(blks) >= 1:
+        val, _ = do_refuse_write("XDELETE", wcs2cs(blks[0]))
+        reply = build_reply(data, op, [struct.pack("<i", val)])
+    elif op == FS_OP_RESTORE:
+        val, _ = do_refuse_write("RESTORE", wcs2cs(blks[0]) if blks else "")
+        reply = build_reply(data, op, [struct.pack("<i", val)])
+    elif op in (FS_OP_OTP_WRITE, FS_OP_OTP_LOCK):
+        reply = build_reply(data, op, [struct.pack("<i", FS_PARAM_ERROR)])
+    elif op == FS_OP_OTP_QUERY_LEN:
+        reply = build_reply(data, op, [struct.pack("<i", FS_PARAM_ERROR),
+                                      struct.pack("<I", 0)])
+    elif op == FS_OP_OTP_READ and len(blks) >= 4:
+        # stock 0x195f8 replies nb=2 [4, len-req]; we send len 0 in block1 so
+        # no zero-filled buffer can be mistaken for real OTP content.
+        reply = build_reply(data, op, [struct.pack("<i", FS_PARAM_ERROR), b""])
+    elif 0x1000 <= op <= 0x10FF:
+        # A synchronous FS request always needs a reply, even for unknown operations.
+        reply = build_reply(data, op, [struct.pack("<i", FS_PARAM_ERROR)])
+    else:
+        return
+    try:
+        send_reply(reply, reply[16:20])
+    except OSError as exc:
+        log("FS reader: reply failed: %s" % exc)
 
 
 # ---------------------------------------------------------------- boot data
@@ -2338,62 +2198,18 @@ def ccb_init():
         os.close(fd)
 
 fs_fd = os.open("/dev/ccci_fs", os.O_RDWR)
-log("opened /dev/ccci_fs fd=%d dirs=%r" % (fs_fd, FSD_DIRS))
-for d in FSD_DIRS.values():
-    log("  %s mounted=%s exists=%s" % (d, os.path.ismount(d), os.path.isdir(d)))
-
 mon_fd = os.open("/dev/ccci_monitor", os.O_RDWR)
-log("comm=%s /dev/ccci_monitor fd=%d" % (
-    open("/proc/self/comm").read().strip(), mon_fd))
 
 t = threading.Thread(target=fs_reader, daemon=True, name="fs_reader")
 t.start()
 
-# v446: stock routes SAR_TABLE_IDX_QUERY (0x4010) to ccci_rpcd. The previous
-# harness had no reader for that userspace port, leaving a real request queued
-# after the complete FS phase. Restore only its binary-proven reply contract.
+# Service kernels that route property and SAR queries to userspace.
 from qqc_rpc_sar import rpc_reader
 rpc_fd = os.open("/dev/ccci_rpc", os.O_RDWR)
-log("opened /dev/ccci_rpc fd=%d; stock SAR query responder" % rpc_fd)
 rpc_thread = threading.Thread(target=rpc_reader,
-                              args=(rpc_fd, EVID, log),
+                              args=(rpc_fd, log),
                               daemon=True, name="rpc_reader")
 rpc_thread.start()
-
-# ---------------------------------------------------------------------------
-# v454 DIAGNOSTIC -- which AP-side service is the modem waiting on?
-#
-# FACT (stock binary /tmp/vend/ccci_mdinit, strings): stock ccci_mdinit opens
-#   /dev/ccci_fs, /dev/ccci_rpc, /dev/ccci_monitor, /dev/ccci_ioctl0..4,
-#   /dev/ccci_md_log_ctrl, /dev/ccci_md_log_rx|tx, /dev/ccci_pcm_rx|tx,
-#   /dev/ccci_uem_rx|tx, /dev/ccci_ccb_*, /dev/ccci_imsa|imsc|imsdc|imsem|imsm|imsv,
-#   /dev/ccci_ipc_*, /dev/ccci_md1_sta, /dev/ccci_mdx_sta,
-#   /dev/ccci_mdl_monitor, /dev/ccci_wifi_proxy, /dev/ccci_woa.
-# This harness opened only fs/rpc/monitor (monitor ioctls only, never read).
-# Observation is read-only: we log what each channel delivers and do not reply,
-# so this boot shows exactly which service the modem blocks on.
-# ---------------------------------------------------------------------------
-def monitor_reader(fd):
-    while True:
-        try:
-            r, _, _ = select.select([fd], [], [], 1.0)
-        except OSError:
-            return
-        if not r:
-            continue
-        try:
-            d = os.read(fd, 4096)
-        except OSError as e:
-            log("MON: read err %s" % e)
-            return
-        if not d:
-            continue
-        if len(d) >= 16:
-            magic, msg, ch, rsv = struct.unpack_from("<IIII", d, 0)
-            log("MON: magic=%08x msg=0x%x ch=%08x resv=0x%x len=%d" %
-                (magic, msg, ch, rsv, len(d)))
-        else:
-            log("MON: raw %s" % binascii.hexlify(d).decode())
 
 
 def port_reader(path, fd):
@@ -2410,30 +2226,12 @@ def port_reader(path, fd):
         except OSError as e:
             log("PORT %s: read err %s" % (name, e))
             return
-        if d:
-            # v536: keep raw bytes AND rendered text -- the MD_LOG payload is the
-            # modem's own console and only the text is readable in the log.
-            try:
-                with open("/run/qqc_port_%s.bin" % name, "ab") as _f:
-                    if os.path.getsize("/run/qqc_port_%s.bin" % name) < (8 << 20):
-                        _f.write(d)
-            except OSError:
-                pass
-            log("PORT %s: RX %d bytes hex=%s ascii=%r" %
-                (name, len(d), binascii.hexlify(d[:96]).decode(),
-                 d[:400].decode("latin1")))
+        if not d:
+            return
 
 
 EXTRA_PORTS = [
-    # v457: exactly the AP-side service ports that the AUTHENTICATED stock
-    # ccci_mdinit opens (verified with strings on /tmp/vend/ccci_mdinit).
-    # NOTE: /dev/ccci_0_200|202|204 are NOT among them -- v454 opened
-    # CCCI_MD_DIRC (ccci_0_200) by mistake, which is why the modem asked on a
-    # channel stock never listens to and a task died at t+156.8.
-    # v461 CORRECTION: /dev/ccci_md_log_ctrl is deliberately NOT opened here.
-    # It is CCCI_UART1 (META) -- opening it sets CRIT_USR_META, and the kernel's
-    # normal-boot MD-start gate (port_proxy.c:1344-1353 + ccci_fsm.c:346) then
-    # blocks the start for BOOT_TIMEOUT. See the file header.
+    # Opening the META channel before READY blocks the boot handshake.
     "/dev/ccci_wifi_proxy", "/dev/ccci_woa", "/dev/ccci_mdl_monitor",
     "/dev/ccci_ioctl0", "/dev/ccci_ioctl1",
     "/dev/ccci_ioctl2", "/dev/ccci_ioctl3", "/dev/ccci_ioctl4",
@@ -2443,16 +2241,13 @@ EXTRA_PORTS = [
     "/dev/ccci_raw_mdm", "/dev/ccci_raw_netd", "/dev/ccci_raw_usb",
     "/dev/ccci_ikeraw", "/dev/ccci_ss_xcap",
 ]
-threading.Thread(target=monitor_reader, args=(mon_fd,), daemon=True,
-                 name="mon_reader").start()
-log("v457 diag: monitor reader started")
+threading.Thread(target=port_reader, args=("/dev/ccci_monitor", mon_fd),
+                 daemon=True, name="mon_reader").start()
 for _p in EXTRA_PORTS:
     try:
         _fd = os.open(_p, os.O_RDWR | os.O_NONBLOCK)
-    except OSError as e:
-        log("v457 diag: open %s failed: %s" % (_p, e))
+    except OSError:
         continue
-    log("v457 diag: open %s fd=%d" % (_p, _fd))
     threading.Thread(target=port_reader, args=(_p, _fd), daemon=True,
                      name=os.path.basename(_p)).start()
 
@@ -2513,16 +2308,6 @@ except OSError as e:
     log("v456: open /dev/ccci_ipc_5 failed: %s" % e)
 
 boot = [0] * 16
-# v536: optional MD logging-mode override, for modem-side visibility only.
-# `MD_CFG_MDLOG_MODE` (index 0) lands in `get_booting_start_id()`'s bits 8..15
-# (ccci_modem.c:1588) and the enum is modem_sys.h: MODE_IDLE=0, MODE_USB=1,
-# MODE_SD=2, MODE_POLLING=3, MODE_WAITSD=4.  Stock user builds send 0; the file
-# is absent unless a run deliberately asks for modem logs.
-try:
-    with open("/run/qqc_mdlog_mode") as _mf:
-        boot[0] = int(_mf.read().strip(), 0)
-except (OSError, ValueError):
-    boot[0] = 0
 boot[MD_CFG_DUMP_FLAG] = MD_DBG_DUMP_INVALID
 # PGZ110 stock persist.vendor.md_c2k_cap_dep_check=0 (OTA vendor/build.prop).
 boot[MD_CFG_RAT_CHK_FLAG] = 0
@@ -2592,58 +2377,6 @@ for attempt in range(1, 6):
 log("DO_START_MD ret = %d" % fcntl.ioctl(mon_fd, CCCI_IOC_DO_START_MD, 0))
 
 # ---------------------------------------------------------------------------
-# v477 -- the one stock-AP action this harness has never performed.
-#
-# FACT: stock ccci_mdinit references /dev/ccci_md_log_ctrl,
-# /dev/ccci_md_log_rx and /dev/ccci_md_log_tx (strings in
-# /tmp/vend/ccci_mdinit), and stock's mdlogger owns the MD log-control channel.
-# This harness has NEVER opened any of them, and the modem's MD_LOG channel
-# (CCIF queue 2 / ttyC1) is completely silent in every run (rxq2 isr_cnt = 0)
-# while FS (q4), RPC (q1) and IMS (q6) all work -- i.e. the modem's log service
-# is not running, which is also why we have no modem-side narrative.
-#
-# This opens them AFTER the modem is READY, so it cannot hit the MD-start
-# critical-user gate (that gate is only evaluated while fsm_routine_boot() is
-# starting the modem; ccci_md_log_ctrl is CCCI_UART1 -> CRIT_USR_META and ttyC1
-# is CCCI_MD_LOG -> CRIT_USR_MDLOG).  Observation only: whatever arrives is
-# logged, nothing is answered.
-# ---------------------------------------------------------------------------
-def post_ready_log_bringup():
-    # v536: poll for READY instead of the fixed 15 s sleep, so the modem's log
-    # ring is drained as early as possible -- with MODE_POLLING the boot-time
-    # narrative would otherwise be lost to ring wrap.  The critical-user gate is
-    # only evaluated while fsm_routine_boot() is starting the modem, so opening
-    # at READY (boot complete) is safe.
-    _t0 = time.time()
-    while time.time() - _t0 < 60:
-        try:
-            _b = bytearray(struct.pack("<I", 0))
-            fcntl.ioctl(mon_fd, CCCI_IOC_GET_MD_STATE, _b, True)
-            if struct.unpack("<I", _b)[0] == MD_STATE_READY:
-                break
-        except OSError:
-            pass
-        time.sleep(0.5)
-    time.sleep(2)
-    for _p in ("/dev/ccci_md_log_ctrl", "/dev/ttyC1"):
-        try:
-            _fd = os.open(_p, os.O_RDWR | os.O_NONBLOCK)
-        except OSError as e:
-            log("v477: open %s failed: %s" % (_p, e))
-            continue
-        log("v477: opened %s fd=%d post-READY" % (_p, _fd))
-        threading.Thread(target=port_reader, args=(_p, _fd), daemon=True,
-                         name=os.path.basename(_p)).start()
-
-
-# MDLOG access is not part of the public service's normal startup contract.
-# The existing diagnostic path remains opt-in and must be board-validated.
-if os.environ.get("MTK_CCCI_ENABLE_MDLOG") == "1":
-    threading.Thread(target=post_ready_log_bringup, daemon=True,
-                     name="post_ready_log").start()
-
-
-# ---------------------------------------------------------------------------
 # v496 -- stock-ccci_mdinit parity for the ioctls this harness never issued.
 #
 # PROGRESS v490 extracted the complete ioctl set of the stock binary.  All of
@@ -2698,126 +2431,9 @@ if ipc_fd is not None:
     threading.Thread(target=time_sync, args=(ipc_fd,), daemon=True,
                      name="time_sync").start()
 
-# ---------------------------------------------------------------------------
-# PEARL-MDRECOVER-1 -- the missing stock-AP action.
-#
-# Android and Linux BOTH hit the custom_nvram_sec -1001 assert (it is a
-# normal event).  The difference is what happens next: stock ccci_mdinit
-# restarts the modem (DO_STOP_MD -> RESET_MD1_MD3_PCCIF -> DO_START_MD and
-# re-send of boot data / time / battery / SIM cfg) and the modem comes back
-# and stays READY.  Our owner started it once and then only logged "alive".
-#
-# This supervisor polls the user-visible MD state and performs that restart
-# sequence on EXCEPTION, with a bounded retry count.  NV is untouched: all
-# modem NVRAM writes still go through the COW overlay.
-# ---------------------------------------------------------------------------
-def _md_user_state():
-    try:
-        _b = bytearray(struct.pack("<I", 0))
-        fcntl.ioctl(mon_fd, CCCI_IOC_GET_MD_STATE, _b, True)
-        return struct.unpack("<I", _b)[0]
-    except OSError:
-        return -1
-
-
-def recover_md(attempt):
-    log("MDRECOVER: attempt %d -- MD in EXCEPTION, restarting" % attempt)
-    # 1) stop -- PEARL-MDRECOVER-6: DO_STOP_MD from EXCEPTION is legal and does
-    # end in CCCI_FSM_GATED (see fsm_routine_stop: it explicitly accepts
-    # CCCI_FSM_EXCEPTION and falls through to `curr_state = CCCI_FSM_GATED`).
-    # The bug was TIMING: the owner waited only 1 s before DO_START_MD, but
-    # fsm_routine_stop polls the modem, runs the EE check and stops the hardware
-    # -- far longer.  DO_START_MD therefore arrived while curr_state was still
-    # CCCI_FSM_STOPPING, fsm_routine_start took the `!= CCCI_FSM_GATED` branch
-    # and called fsm_routine_zombie(), so the boot never ran and the modem parked
-    # in BOOTING.  Wait for the user-visible state to return to 0 (GATED) first.
-    #
-    # PEARL-MDRECOVER-2 note: OFF by default.  The FSM already performs
-    # its own restart (md_state 5 -> 7 -> 1) when the modem faults; issuing
-    # DO_STOP_MD/DO_START_MD on top of that fights the FSM and leaves the modem
-    # parked in BOOTING.  Set PEARL_MDRECOVER_STOPSTART=1 to restore the old
-    # behaviour.
-    if os.environ.get("PEARL_MDRECOVER_STOPSTART", "1") == "1":
-        try:
-            _mode = os.environ.get("PEARL_MDRECOVER_RESET", "stop")
-            if _mode == "stop":
-                _buf = bytearray(struct.pack("<I", 0))   # 0 = normal stop
-                log("MDRECOVER: DO_STOP_MD -> %d"
-                    % fcntl.ioctl(mon_fd, CCCI_IOC_DO_STOP_MD, _buf, True))
-            elif _mode == "md_rst":
-                log("MDRECOVER: DO_MD_RST -> %d"
-                    % fcntl.ioctl(mon_fd, CCCI_IOC_DO_MD_RST, 0))
-            else:
-                log("MDRECOVER: MD_RESET(C,0) -> %d"
-                    % fcntl.ioctl(mon_fd, CCCI_IOC_MD_RESET, 0))
-        except OSError as e:
-            log("MDRECOVER: reset failed: %s" % e)
-        # wait for GATED (user-visible MD state 0) before starting, else
-    # fsm_routine_start zombies out.  Bounded so we never hang.
-    _g = 0
-    while _g < 40:
-        if _md_user_state() == 0:
-            log("MDRECOVER: FSM reached GATED after %.1fs" % (_g * 0.5))
-            break
-        time.sleep(0.5)
-        _g += 1
-    if _g >= 40:
-        log("MDRECOVER: FSM did not reach GATED in 20s (state=%d)"
-            % _md_user_state())
-    # 2) reset the MD1/MD3 PCCIF -- the step our owner never had
-    try:
-        log("MDRECOVER: RESET_MD1_MD3_PCCIF -> %d"
-            % fcntl.ioctl(mon_fd, CCCI_IOC_RESET_MD1_MD3_PCCIF, 0))
-    except OSError as e:
-        log("MDRECOVER: RESET_MD1_MD3_PCCIF failed: %s" % e)
-    time.sleep(1.0)
-    # 3) start again -- same gate as (1); the FSM owns the restart.
-    if os.environ.get("PEARL_MDRECOVER_STOPSTART", "1") == "1":
-        try:
-            log("MDRECOVER: DO_START_MD -> %d"
-                % fcntl.ioctl(mon_fd, CCCI_IOC_DO_START_MD, 0))
-        except OSError as e:
-            log("MDRECOVER: DO_START_MD failed: %s" % e)
-    # 3b) PEARL-MDRECOVER-3: re-write the CCB control headers.  The stock AP
-    # builds them before the modem runs its cccisrv_task_init (owner v451 does
-    # the same on the first boot).  After a restart the modem re-runs that init,
-    # so the headers must be rebuilt or it parks in BOOTING and never reaches
-    # HS1.
-    try:
-        log("MDRECOVER: ccb_init() -> %s" % ccb_init())
-    except Exception as e:
-        log("MDRECOVER: ccb_init() raised: %s" % e)
-    # 3c) PEARL-SIMLOCK-1: re-arm the SIM-lock random pattern message
-    try:
-        _b = bytearray(struct.pack("<I", 0))
-        fcntl.ioctl(mon_fd, CCCI_IOC_SIM_LOCK_RANDOM_PATTERN, _b, True)
-        log("MDRECOVER: SIM_LOCK_RANDOM_PATTERN re-sent")
-    except OSError as e:
-        log("MDRECOVER: SIM_LOCK_RANDOM_PATTERN failed: %s" % e)
-    # 4) re-send the boot-time context stock re-sends
-    time.sleep(1.0)
-    try:
-        _buf = bytearray(struct.pack("<I", 0))
-        fcntl.ioctl(mon_fd, CCCI_IOC_SET_BOOT_DATA, _buf, True)
-        log("MDRECOVER: SET_BOOT_DATA re-sent")
-    except OSError as e:
-        log("MDRECOVER: SET_BOOT_DATA failed: %s" % e)
-    for _name, _cmd in (("SEND_BATTERY_INFO", CCCI_IOC_SEND_BATTERY_INFO),
-                        ("SEND_RUNTIME_DATA", CCCI_IOC_SEND_RUNTIME_DATA)):
-        try:
-            log("MDRECOVER: %s -> %d" % (_name, fcntl.ioctl(mon_fd, _cmd, 0)))
-        except OSError as e:
-            log("MDRECOVER: %s failed: %s" % (_name, e))
-
 
 def simlock_sender():
-    """PEARL-SIMLOCK-1: periodically deliver CCCI_MD_MSG_RANDOM_PATTERN.
-
-    The modem's custom_nvram_sec security check runs shortly after READY; the
-    stock AP triggers the message via CCCI_IOC_SIM_LOCK_RANDOM_PATTERN.  Send it
-    from boot through READY (and after every restart) so the modem always has
-    it.  The kernel ignores the argument, so the value is irrelevant.
-    """
+    """Send the stock SIM lock notification during modem startup."""
     try:
         libc.prctl(15, b"ccci_mdinit", 0, 0, 0)
     except Exception:
@@ -2840,73 +2456,12 @@ def simlock_sender():
 
 threading.Thread(target=simlock_sender, daemon=True, name="simlock").start()
 
-
-def md_supervisor():
-    global ipc_fd
-    # PEARL-MDRECOVER-7 -- THE fix.
-    #
-    # ccci_fsm_ioctl.c:409 has  char *VALID_USER = "ccci_mdinit";  and the
-    # CCCI_IOC_DO_START_MD handler does
-    #     if (strncmp(current->comm, VALID_USER, strlen(VALID_USER)) == 0)
-    #         fsm_append_command(ctl, CCCI_COMMAND_START, 0);
-    #     else
-    #         CCCI_ERROR_LOG(..., "drop invalid user:%s call MD start ioctl\n", ...);
-    # current->comm is the *thread* name, not the process name.  The owner's main
-    # thread renames itself to "ccci_mdinit" with prctl(PR_SET_NAME) (see the
-    # module header), which is why the initial DO_START_MD works.  This
-    # supervisor runs in its own thread whose comm is "md_supervisor", so every
-    # recovery DO_START_MD was silently DROPPED:
-    #     [ccci1/fsm]drop invalid user:md_supervisor call MD start ioctl
-    # The modem therefore never restarted and parked in BOOTING forever.
-    # threading.Thread(name=...) only sets the Python-side name; the OS comm
-    # must be set from inside the thread with prctl.
-    try:
-        libc.prctl(15, b"ccci_mdinit", 0, 0, 0)   # PR_SET_NAME = 15
-    except Exception as e:
-        log("MDRECOVER: prctl(PR_SET_NAME) failed: %s" % e)
-    _t0 = time.time()
-    while time.time() - _t0 < 120:      # wait for the first READY/EXCEPTION
-        _st = _md_user_state()
-        if _st in (MD_STATE_READY, MD_STATE_EXCEPTION):
-            break
-        time.sleep(1)
-    _n = 0
-    while _n < 100:      # PEARL-MDRECOVER-9: 提高上限，便于抓 MD 窗口
-        _st = _md_user_state()
-        if _st == MD_STATE_EXCEPTION:
-            _n += 1
-            recover_md(_n)
-            time.sleep(8)      # give the FSM's own restart time to progress
-            if ipc_fd is not None:
-                try:
-                    fcntl.ioctl(ipc_fd, CCCI_IPC_UPDATE_TIMEZONE, MD_TIME_TZ)
-                    fcntl.ioctl(ipc_fd, CCCI_IPC_UPDATE_TIME, MD_TIME_TZ)
-                    log("MDRECOVER: time re-sent")
-                except OSError as e:
-                    log("MDRECOVER: time re-send failed: %s" % e)
-        else:
-            time.sleep(2)
-    log("MDRECOVER: gave up after %d attempts (md_state=%d)" % (_n, _st))
-
-
-threading.Thread(target=md_supervisor, daemon=True,
-                 name="md_supervisor").start()
-
 signal.signal(signal.SIGTERM, bye)
 signal.signal(signal.SIGINT, bye)
 
 if lifetime:
-    log("holding both fds for %d s (modem supervisor)" % lifetime)
+    time.sleep(lifetime)
+    bye(None, None)
 else:
-    log("holding both fds until killed (modem supervisor)")
-start = time.time()
-while not lifetime or time.time() - start < lifetime:
-    time.sleep(5)
-    with hlock:
-        hl = {k: v["path"] for k, v in handles.items()}
-    log("alive %ds handles=%r" % (time.time() - start, hl))
-
-log("lifetime done: closing fds, modem will be stopped")
-os.close(mon_fd)
-os.close(fs_fd)
-os.close(rpc_fd)
+    while True:
+        signal.pause()
