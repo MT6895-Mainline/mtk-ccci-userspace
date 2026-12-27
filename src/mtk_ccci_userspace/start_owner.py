@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 HERE = Path(__file__).resolve().parent
 RUN = Path("/run/mtk-ccci")
@@ -50,6 +51,20 @@ def boot_slot():
     return chr(slot[0])
 
 
+def rubens_wait_idle():
+    # GET_MD_STATE already reports idle during WAITING_TO_STOP (7). Wait for
+    # the actual power-off before restarting MD1 after a tray change.
+    boot = Path("/sys/kernel/ccci/boot")
+    deadline = time.monotonic() + 4
+    while True:
+        state = boot.read_text().split("|", 1)[0].strip()
+        if state in {"md1:0", "md1:1"}:  # INVALID at boot, GATED after stop
+            return
+        if state != "md1:7" or time.monotonic() >= deadline:
+            raise RuntimeError(f"MD1 isn't idle ({state})")
+        time.sleep(0.1)
+
+
 def rubens_preflight():
     if os.path.samefile("/proc/self/ns/mnt", "/proc/1/ns/mnt"):
         raise RuntimeError("Start via rubens-modem.service in a private mount namespace")
@@ -57,8 +72,7 @@ def rubens_preflight():
         raise RuntimeError("This modem profile only supports Rubens")
     if (HERE / "kernel.release").read_text().strip() != os.uname().release:
         raise RuntimeError("Owner and running kernel do not match")
-    if Path("/sys/kernel/ccci/boot").read_text().split("|")[0].strip() != "md1:0":
-        raise RuntimeError("MD1 isn't idle")
+    rubens_wait_idle()
     if "LK load MD success!" not in Path("/sys/kernel/ccci/lk_md").read_text():
         raise RuntimeError("LK did not load the modem image")
     for dev in ("ccci_monitor", "ccci_fs", "ccci_rpc", "ccci_ccb_ctrl", "ttyCCCI0", "ttyCMIPC1"):

@@ -14,6 +14,42 @@ from test_rpc_sar import frame, rpc_sar
 
 
 class RubensTests(unittest.TestCase):
+    def test_optional_speech_port_reserved_before_app_install(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            md = sandbox(Path(tmp))
+        ports = md["EXTRA_PORTS"]
+        self.assertIn("/dev/ccci_aud", ports)
+        with patch.dict(os.environ, MTK_CCCI_BOARD="rubens", MTK_CCCI_SPEECH="1"):
+            with patch.object(os.path, "exists", return_value=False):
+                self.assertEqual(md["owner_extra_ports"](),
+                                 [p for p in ports if p != "/dev/ccci_aud"])
+            os.environ["MTK_CCCI_BOARD"] = "qqcandy"
+            self.assertEqual(md["owner_extra_ports"](), ports)
+            os.environ["MTK_CCCI_BOARD"] = "rubens"
+            del os.environ["MTK_CCCI_SPEECH"]
+            self.assertEqual(md["owner_extra_ports"](), ports)
+
+    def test_md_idle_before_first_start_and_after_stop(self):
+        with (patch.object(Path, "read_text", side_effect=[
+                "md1:0 | md2:n/a\n", "md1:7 | md2:n/a\n", "md1:1 | md2:n/a\n"]),
+              patch.object(owner.time, "sleep") as sleep):
+            owner.rubens_wait_idle()
+            owner.rubens_wait_idle()
+            sleep.assert_called_once()
+
+    def test_md_refuses_busy_stuck_or_unknown_states(self):
+        with (patch.object(Path, "read_text") as boot,
+              patch.object(owner.time, "sleep") as sleep):
+            for raw in ("md1:2", "md1:3", "md1:4", "md1:5", "md1:6", "md1:10",
+                        "", "md1:n/a", "md2:1", "md1:1 extra", "md2:0 | md1:1"):
+                boot.return_value = raw
+                with self.subTest(raw=raw), self.assertRaises(RuntimeError):
+                    owner.rubens_wait_idle()
+            boot.return_value = "md1:7"
+            with patch.object(owner.time, "monotonic", side_effect=[0, 4]), self.assertRaises(RuntimeError):
+                owner.rubens_wait_idle()
+            sleep.assert_not_called()
+
     def test_slot_is_required(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(owner, "DT", Path(tmp)):
             chosen = Path(tmp) / "chosen"

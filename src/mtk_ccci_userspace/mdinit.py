@@ -2241,9 +2241,20 @@ EXTRA_PORTS = [
     "/dev/ccci_raw_mdm", "/dev/ccci_raw_netd", "/dev/ccci_raw_usb",
     "/dev/ccci_ikeraw", "/dev/ccci_ss_xcap",
 ]
+
+
+def owner_extra_ports():
+    # The optional Rubens speech client can be installed or started after
+    # the modem. Leave its exclusive port free for the entire owner lifetime.
+    if (os.environ.get("MTK_CCCI_BOARD") == "rubens"
+            and os.environ.get("MTK_CCCI_SPEECH") == "1"):
+        return [port for port in EXTRA_PORTS if port != "/dev/ccci_aud"]
+    return EXTRA_PORTS
+
+
 threading.Thread(target=port_reader, args=("/dev/ccci_monitor", mon_fd),
                  daemon=True, name="mon_reader").start()
-for _p in EXTRA_PORTS:
+for _p in owner_extra_ports():
     try:
         _fd = os.open(_p, os.O_RDWR | os.O_NONBLOCK)
     except OSError:
